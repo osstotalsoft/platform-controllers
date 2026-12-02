@@ -122,12 +122,21 @@ monitors infrastructure manifests and provisions the desired infrastructure for 
 | VAULT_ADDR             | http://localhost:8200 | address to vault server                                                                |
 | VAULT_TOKEN            | {token}               | vault token                                                                            |
 | MIGRATION_JOBS_ENABLED | false                 | whether to start migration jobs, see [Migration jobs](#migration-jobs); default `true` |
+| PULUMI_RUN_PROGRAM     | true                  | run the Pulumi program during the refresh, see [Refreshing with the program](#refreshing-with-the-program); default `false` |
 
 ### Migration jobs
 
 When a tenant's domain is provisioned with changes and the tenant is enabled, the provisioner starts the domain's migrations: it clones every Job labelled `provisioning.totalsoft.ro/migration-job-template: "true"` and `platform.totalsoft.ro/domain: <domain>` into a Job for the tenant.
 
 `MIGRATION_JOBS_ENABLED=false` (Helm value `global.migrationJobsEnabled: false`) turns this off for the whole cluster
+
+### Refreshing with the program
+
+`PULUMI_RUN_PROGRAM=true` makes the Pulumi CLI run the program during the refresh before each update (like `pulumi refresh --run-program`), so resources are refreshed with the provider version the program uses, not the one recorded in the state.
+
+Use it after an `azure-native` upgrade. v3 changed the default Azure API versions, so a stack's first update after the upgrade sends a full PUT for every Azure resource (`~azureApiVersion`). For an `AzureManagedDatabase` restored with `restoreFrom`, the stored inputs still ask for a restore, and the PUT fails with `409 RemoteDatabaseExists` (`AzureDatabase` copies are exposed the same way). With the variable on, the refresh records the new API version and the update sends no PUT.
+
+It runs the program twice per reconcile, so turn it off once every stack has reconciled after the upgrade. The restore inputs stay in the state, so a later change that updates such a database still fails; remove them with `pulumi stack export` / `pulumi stack import`.
 
 ### Target
 
@@ -374,7 +383,7 @@ Without it, exporting works, but as soon as a value stops being exported, its st
 
 #### Deleting, re-exporting and recovering
 
-When a value stops being exported (or its tenant or domain is removed), its secret is deleted, which in Key Vault is a soft delete: it stays recoverable for the vault's retention period, and `azure-native` v2 doesn't recover it when the same value is exported again. Until it is purged (`az keyvault secret purge --vault-name <vault> --name <secret>`) or its retention ends, exporting the same key from the same object again fails with a conflict.
+When a value stops being exported (or its tenant or domain is removed), its secret is deleted, which in Key Vault is a soft delete: it stays recoverable for the vault's retention period. When the same key is exported again from the same object, `azure-native` (v3) gets a conflict from ARM, recovers the soft-deleted secret through the vault's data plane, and writes the exported value to it (a new version only when the value changed), retrying for up to 3 minutes while the soft delete becomes visible. Recovering goes through the data plane too, and **Key Vault Secrets Officer** (all the `Microsoft.KeyVault/vaults/secrets/*` data actions) already allows it; a vault using access policies also needs the secret **Recover** permission. Without it, the conflict is reported after about 30 seconds, and the secret has to be purged (`az keyvault secret purge --vault-name <vault> --name <secret>`) or recovered by hand before the export succeeds.
 
 Changing a platform's store type, vault name or resource group reprovisions the platform's domains, for the platform and each of its tenants; changing only `workloadIdentityClientId` doesn't, since no export depends on it. In import mode (see below), secrets that already exist in the vault are adopted instead of created, since `azure-native` refuses to create a secret that exists (`cannot create already existing resource`); unlike stateful resources, a secret that doesn't exist yet is simply created. Azure never returns a secret's value, so the import leaves the secret as it is, and the post-import update then writes the exported value, attributes and tags.
 
@@ -1132,10 +1141,14 @@ Definition can be found [here](./helm/crds/provisioning.totalsoft.ro_keycloakcli
 
 The `KeycloakClient` spec has the following fields:
 
-- `clientName`: The display name of the client in Keycloak.
-- `clientId`: The client identifier used by applications.
+- `clientName`: The display name of the client in Keycloak. For a `Tenant` target the tenant name is appended (`<clientName>-<tenant>`).
+- `clientId`: The client identifier used by applications. For a `Tenant` target the tenant name is appended (`<clientId>-<tenant>`).
 - `realm`: The Keycloak realm where the client will be created.
 - `organization`: Optional organization identifier/template used to associate the service account with a Keycloak organization.
+- `rootUrl`, `baseUrl`: Optional root and base URLs of the client.
+- `redirectUris`, `postLogoutRedirectUris`, `webOrigins`: Optional lists of valid redirect URIs, post-logout redirect URIs and allowed CORS origins.
+- `frontchannelLogout`, `frontchannelLogoutUrl`: Optional front-channel logout switch and URL.
+- `pkceCodeChallengeMethod`: Optional PKCE code challenge method, e.g. `S256`.
 - `enabled`: Indicates if the client is enabled.
 - `consentRequired`: Indicates if user consent is required.
 - `publicClient`: Indicates whether the client is public or confidential.
@@ -1152,6 +1165,20 @@ The `KeycloakClient` spec has the following fields:
 - `target`: The provisioning target. Can be `Tenant` or `Platform`.
 - `exports`: Exported values such as `clientId` and `clientSecret`.
 - `dependsOn`: Optional dependencies on other provisioning resources.
+
+The URL fields (`rootUrl`, `baseUrl`, `redirectUris`, `postLogoutRedirectUris`, `webOrigins`, `frontchannelLogoutUrl`) are Go templates rendered against the provisioning target, like `organization` and the export key templates. A `Tenant`-targeted client can therefore point each tenant's client at that tenant's application:
+
+```yaml
+spec:
+  clientId: backoffice # provisioned as backoffice-<tenant>
+  rootUrl: https://backoffice-{{ .Tenant.Code }}.example.com/
+  redirectUris:
+    - https://backoffice-{{ .Tenant.Code }}.example.com/*
+  webOrigins:
+    - https://backoffice-{{ .Tenant.Code }}.example.com
+  target:
+    category: Tenant
+```
 
 ## Example
 
