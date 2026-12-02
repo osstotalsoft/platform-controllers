@@ -7,9 +7,9 @@ import (
 	"sync"
 
 	fluxv2 "github.com/fluxcd/helm-controller/api/v2"
-	compute "github.com/pulumi/pulumi-azure-native-sdk/compute/v2"
-	azureSql "github.com/pulumi/pulumi-azure-native-sdk/sql/v2"
-	"github.com/pulumi/pulumi-azure-native-sdk/storage/v2"
+	compute "github.com/pulumi/pulumi-azure-native-sdk/compute/v3"
+	azureSql "github.com/pulumi/pulumi-azure-native-sdk/sql/v3"
+	"github.com/pulumi/pulumi-azure-native-sdk/storage/v3"
 	"github.com/pulumi/pulumi-keycloak/sdk/v6/go/keycloak/openid"
 	"github.com/pulumi/pulumi-minio/sdk/go/minio"
 	"github.com/pulumi/pulumi/sdk/v3/go/pulumi"
