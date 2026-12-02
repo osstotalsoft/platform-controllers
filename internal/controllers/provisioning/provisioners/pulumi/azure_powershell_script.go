@@ -67,7 +67,7 @@ func deployAzurePowerShellScript(target provisioning.ProvisioningTarget,
 
 		err = valueExporter(newExportContext(ctx, domain, azurePowerShellScript.Name, azurePowerShellScript.ObjectMeta, gvk),
 
-			map[string]exportTemplateWithValue{"scriptOutputs": {exp.ScriptOutputs, script.Outputs.ApplyT(func(outputs map[string]interface{}) (string, error) {
+			map[string]exportTemplateWithValue{"scriptOutputs": {exp.ScriptOutputs, script.Outputs.ApplyT(func(outputs any) (string, error) {
 				outputsJson, err := json.Marshal(outputs)
 				if err != nil {
 					return "", err

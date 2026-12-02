@@ -96,10 +96,7 @@ func (d *domainDependencies) succeeded(key string, hasResources bool) []string {
 }
 
 // canProvisionDomainForTenant tells whether domain can be provisioned for tenant now, as far as Domain.spec.dependsOn
-// is concerned. When it can't, it records why: a WaitingForDomain event, when a domain it depends on isn't provisioned
-// yet for the tenant (the domain is woken when that one is), or a DomainDependencyCycle event, when the domain is on a
-// dependency cycle among the tenant's domains. An error means readiness couldn't be determined; the sync should be
-// retried.
+// is concerned.
 func (c *ProvisioningController) canProvisionDomainForTenant(tenant *platformv1.Tenant, domain string) (bool, error) {
 	deps := c.domainDependenciesForTenant(tenant, domain)
 	if len(deps) == 0 {
@@ -115,7 +112,7 @@ func (c *ProvisioningController) canProvisionDomainForTenant(tenant *platformv1.
 		cycleErr := fmt.Errorf("domain dependency cycle: %s", strings.Join(cycle, " -> "))
 		klog.InfoS("Domain is on a dependency cycle, not provisioning it", "tenant", tenantKey, "domain", domain, "cycle", cycle)
 		c.recorder.Event(tenant, corev1.EventTypeWarning, DomainDependencyCycleReason, cycleErr.Error())
-		c.publishFailureEvents(tenant, domain, cycleErr)
+		c.publishFailureEvents(tenant, domain, nil, cycleErr)
 		return false, nil
 	}
 
@@ -132,6 +129,7 @@ func (c *ProvisioningController) canProvisionDomainForTenant(tenant *platformv1.
 			msg := fmt.Sprintf("domain %s waits for domain %s to be provisioned", domain, dep)
 			klog.InfoS("Domain waits for a dependency", "tenant", tenantKey, "domain", domain, "dependency", dep)
 			c.recorder.Event(tenant, corev1.EventTypeNormal, WaitingForDomainReason, msg)
+			c.publishWaitingEvent(tenant, domain, []string{dep})
 			return false, nil
 		}
 		c.dependencies.removeWaiting(depKey, domain)

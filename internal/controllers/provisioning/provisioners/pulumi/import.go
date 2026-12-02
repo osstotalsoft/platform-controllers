@@ -147,6 +147,19 @@ func statefulResourceMetas(infra *provisioning.InfrastructureManifests) []*provi
 	return metas
 }
 
+// honorsImport tells whether resources of kind honor spec.import: the kinds of statefulResourceMetas.
+func honorsImport(kind provisioningv1.ProvisioningResourceKind) bool {
+	switch kind {
+	case provisioning.ProvisioningResourceKindAzureDatabase,
+		provisioning.ProvisioningResourceKindAzureManagedDatabase,
+		provisioning.ProvisioningResourceKindMsSqlDatabase,
+		provisioning.ProvisioningResourceKindMinioBucket,
+		provisioning.ProvisioningResourceKindAzureBlobContainer:
+		return true
+	}
+	return false
+}
+
 // forResource returns the import options of the resource with the given provisioning meta: its own
 // spec.import when set (with the tenant and tenant category overrides already applied to it),
 // otherwise the stack's setting. Safe to call on a nil receiver.
