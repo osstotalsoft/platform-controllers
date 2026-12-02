@@ -46,10 +46,30 @@ func marshal(data interface{}) ([]byte, error) {
 	return jsoniter.Marshal(data)
 }
 
+// The metadata every published message carries, which rusi sends as the message's headers.
+const (
+	// MessageIdHeader identifies the message: a new id for each publish. A consumer recognises a redelivered message
+	// by it.
+	MessageIdHeader = "nbb-messageId"
+	// CorrelationIdHeader correlates the message with what follows from it. Every publish starts a new correlation.
+	CorrelationIdHeader = "nbb-correlationId"
+	// SourceHeader names the publisher.
+	SourceHeader = "nbb-source"
+
+	source = "platform-controllers"
+)
+
+// newMetadata returns the metadata of one message: its own message id and correlation id, and the source.
+func newMetadata() map[string]string {
+	return map[string]string{
+		MessageIdHeader:     uuid.New().String(),
+		CorrelationIdHeader: uuid.New().String(),
+		SourceHeader:        source,
+	}
+}
+
 func Publish(ctx context.Context, topic string, data interface{}, platform string) error {
 	var (
-		correlationId  string = "nbb-correlationId"
-		source         string = "nbb-source"
 		rusiPubSubName string = fmt.Sprintf("%s-pubsub", platform)
 	)
 	rc, err := newRusiClient(ctx)
@@ -62,13 +82,11 @@ func Publish(ctx context.Context, topic string, data interface{}, platform strin
 		return err
 	}
 
-	metadata := map[string]string{correlationId: uuid.New().String(), source: "platform-controllers"}
-
 	var pr = v1.PublishRequest{
 		PubsubName: rusiPubSubName,
 		Topic:      topic,
 		Data:       jsonData,
-		Metadata:   metadata,
+		Metadata:   newMetadata(),
 	}
 	_, err = rc.Publish(ctx, &pr)
 	return err

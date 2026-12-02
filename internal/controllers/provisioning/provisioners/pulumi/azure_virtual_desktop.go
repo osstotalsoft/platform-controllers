@@ -32,6 +32,8 @@ type AzureVirtualDesktop struct {
 	RemoteAppGroupAssignment     *authorization.RoleAssignment
 	RemoteDesktopGroupAssignment *authorization.RoleAssignment
 	ScalingPlan                  *desktopvirtualization.ScalingPlan
+	// VMs are the session hosts of the host pool.
+	VMs []*AzureVirtualDesktopVM
 }
 
 type AzureVirtualDesktopVM struct {
@@ -843,6 +845,7 @@ func deployAzureVirtualDesktop(target provisioning.ProvisioningTarget, resourceG
 
 		vms[i] = avdVM
 	}
+	avdComponent.VMs = vms
 
 	for _, exp := range avd.Spec.Exports {
 		err = valueExporter(newExportContext(ctx, exp.Domain, avd.Name, avd.ObjectMeta, gvk),

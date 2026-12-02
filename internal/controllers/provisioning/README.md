@@ -256,11 +256,169 @@ The controller installs the following Pulumi plugins at startup:
 
 ## RUSI events
 
-When `RUSI_ENABLED=true` the controller publishes events to the following topics after each reconcile:
+When `RUSI_ENABLED=true` the controller publishes events to the following topics, one per domain of a tenant or of a platform:
 
 | Topic | Fired when |
 |-------|-----------|
+| `PlatformControllers.ProvisioningController.TenantProvisioningStarted` | The provisioner is about to run for a domain of a tenant |
+| `PlatformControllers.ProvisioningController.TenantProvisioningWaiting` | A domain of a tenant waits for a domain it depends on |
 | `PlatformControllers.ProvisioningController.TenantProvisionedSuccessfully` | Tenant provisioning succeeded |
 | `PlatformControllers.ProvisioningController.TenantProvisioningFailed` | Tenant provisioning failed |
 | `PlatformControllers.ProvisioningController.PlatformProvisionedSuccessfully` | Platform provisioning succeeded |
 | `PlatformControllers.ProvisioningController.PlatformProvisioningFailed` | Platform provisioning failed |
+
+The messages are JSON objects with the field names below. Fields are only ever added, so a consumer should ignore the ones it doesn't know.
+
+Every message, of this controller and of the others, is published with these metadata entries, which rusi delivers as the message's headers:
+
+| Header | Value |
+|--------|-------|
+| `nbb-messageId` | A new UUID for each published message. The broker redelivers a message with the same id, so a consumer recognises a redelivery by it. A retried sync publishes a new message, with a new id. |
+| `nbb-correlationId` | A new UUID for each published message, not the same as its message id |
+| `nbb-source` | `platform-controllers` |
+
+A success is published after every sync, whether or not anything changed. A failed sync is retried with backoff, and publishes a failure every time. Every `TenantProvisioningStarted` is followed by a `TenantProvisionedSuccessfully` or a `TenantProvisioningFailed` for the same tenant and domain, unless the controller stops in between. Nothing is published when a domain is removed from a tenant and its stack is destroyed.
+
+### Tenant events
+
+All four tenant events start with the same fields, and all but the first five were added later:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `TenantId` | string | `spec.id` of the Tenant |
+| `TenantName` | string | Name of the Tenant |
+| `TenantDescription` | string | `spec.description` of the Tenant |
+| `Platform` | string | `spec.platformRef` of the Tenant |
+| `Domain` | string | The domain that was synced |
+| `OccurredAt` | string | When the event was published: UTC, RFC 3339, with up to nine fractional digits |
+
+#### `TenantProvisioningStarted`
+
+Published right before the provisioner runs for the domain, including for a domain that has no resources for the tenant. It has the common fields only.
+
+```json
+{
+  "TenantId": "7a0d6a53-6a0c-4a2e-9d55-0d1c7c6f2b11",
+  "TenantName": "mf",
+  "TenantDescription": "MF",
+  "Platform": "one-dev.qa",
+  "Domain": "hr-admin",
+  "OccurredAt": "2026-11-27T10:15:02.441820412Z"
+}
+```
+
+#### `TenantProvisioningWaiting`
+
+Published where the `WaitingForDomain` Kubernetes event is recorded on the Tenant: the domain is not provisioned, because a domain it depends on (`Domain.spec.dependsOn`) is not provisioned yet for the tenant. It is published again every time the domain is synced while it waits.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `WaitingFor` | string[] | The domains waited for. It names the first dependency found not provisioned; when the domain has more, the next one is named in a later event, once the first is provisioned. |
+
+```json
+{
+  "TenantId": "7a0d6a53-6a0c-4a2e-9d55-0d1c7c6f2b11",
+  "TenantName": "mf",
+  "TenantDescription": "MF",
+  "Platform": "one-dev.qa",
+  "Domain": "portal",
+  "WaitingFor": ["hcm-self-service"],
+  "OccurredAt": "2026-11-27T10:15:02.441820412Z"
+}
+```
+
+#### `TenantProvisionedSuccessfully`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Changes` | object | What the sync did, as counts of the provisioner's own resources: `Created`, `Imported` (existing resources adopted, not created), `Updated`, `Replaced` (deleted and created again), `Deleted`, `Unchanged`. Always present, with all six counts. The sync changed something when any count other than `Unchanged` is above zero, which is also what starts the migration jobs; there is no separate flag for it. All zero when the domain has no resources for the tenant and there was nothing to remove; a domain whose last resource went away reports what was removed in `Deleted`. |
+| `Resources` | object[] | One entry per declared provisioning resource, ordered by kind, namespace and name. Empty when the domain has no resources for the tenant. |
+
+The counts of `Changes` are in the provisioner's own resources, not in the declared resources of the domain, so they are usually higher than the number of entries in `Resources`: one declared resource can take several of them (a database with its users, a script with the ConfigMap it exports to), and the provisioner counts its own bookkeeping too (with Pulumi, the stack itself). The message names no stack, project or update number: those belong to the provisioner in use.
+
+Each entry of `Resources` is one declared resource (a `HelmReleaseV2`, an `AzureManagedDatabase` and so on), however many Pulumi resources it took to provision:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Kind` | string | Kind of the provisioning resource |
+| `Name` | string | Name of the provisioning resource |
+| `Namespace` | string | Namespace of the provisioning resource |
+| `Details` | object | What the resource became for this tenant, as strings by name. See the table below. Empty for the kinds that have none. A detail without a value is left out. |
+| `Import` | boolean or null | The [import](../../../README.md#importing-existing-resources-disaster-recovery) setting in effect for the resource: its own `spec.import` with the overrides applied, or else the tenant's `spec.import`, or else `PULUMI_IMPORT_ALL`. `null` for the kinds that don't honor import. |
+
+| Kind | `Details` |
+|------|-----------|
+| `HelmRelease`, `HelmReleaseV2` | `fluxReleaseName` (name of the Flux HelmRelease), `namespace` (its namespace), `releaseName` (name of the Helm release), `chart` and `version`. A `HelmReleaseV2` with a chart reference has `chartRef` instead of the last two, as `<kind>/<namespace>/<name>`, or `<kind>/<name>` when the reference has no namespace. |
+| `AzureDatabase`, `AzureManagedDatabase`, `MsSqlDatabase` | `dbName` |
+| `MinioBucket` | `bucketName` |
+| `AzureBlobContainer` | `containerName`, `accountName` |
+| `KeycloakClient` | `clientId` |
+| `EntraUser` | `userPrincipalName` |
+| `AzureVirtualMachine` | `vmName`, `computerName` |
+| `AzureVirtualDesktop` | `hostPoolName`, `computerNames` (the computer names of the session hosts, separated by ` ; ` like the exported `computerName`) |
+| `AzurePowerShellScript`, `LocalScript` | None |
+
+The details are names only, read from the resource the provisioner created and from the declared resource's spec. No access key, secret key, SAS URL, client secret, password, admin user name or script output is ever part of a message.
+
+```json
+{
+  "TenantId": "7a0d6a53-6a0c-4a2e-9d55-0d1c7c6f2b11",
+  "TenantName": "mf",
+  "TenantDescription": "MF",
+  "Platform": "one-dev.qa",
+  "Domain": "hr-admin",
+  "Changes": { "Created": 0, "Imported": 0, "Updated": 1, "Replaced": 0, "Deleted": 0, "Unchanged": 6 },
+  "Resources": [
+    {
+      "Kind": "AzureManagedDatabase",
+      "Name": "charisma-online-db",
+      "Namespace": "qa-hcm",
+      "Details": { "dbName": "hcm-charisma-online_one-dev_qa_mf" },
+      "Import": false
+    },
+    {
+      "Kind": "HelmReleaseV2",
+      "Name": "charisma-online",
+      "Namespace": "qa-hcm",
+      "Details": {
+        "chart": "charisma-online",
+        "fluxReleaseName": "charisma-online-mf",
+        "namespace": "qa-hcm",
+        "releaseName": "charisma-online-mf",
+        "version": "2026.3.14"
+      },
+      "Import": null
+    }
+  ],
+  "OccurredAt": "2026-11-27T10:15:41.906331745Z"
+}
+```
+
+#### `TenantProvisioningFailed`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Error` | string | The error of the failed sync |
+| `Attempt` | number | The number of the try, from 1: one more than the times the work queue has requeued the sync after an error since its last success. A failure that is not retried, a domain dependency cycle, is always attempt 1. |
+| `Resources` | object[] or null | The resources declared for the domain, which the failed sync was provisioning, as `Kind`, `Name` and `Namespace` only, in the same order as in a success. `null` when the sync failed before they were read, on a domain dependency cycle. |
+
+```json
+{
+  "TenantId": "7a0d6a53-6a0c-4a2e-9d55-0d1c7c6f2b11",
+  "TenantName": "mf",
+  "TenantDescription": "MF",
+  "Platform": "one-dev.qa",
+  "Domain": "hcm-self-service",
+  "Error": "HelmRelease hcm-self-service-mf: timed out waiting for the release to become ready",
+  "Attempt": 4,
+  "Resources": [
+    { "Kind": "HelmReleaseV2", "Name": "hcm-self-service", "Namespace": "qa-hcm" },
+    { "Kind": "LocalScript", "Name": "prepare-self-service", "Namespace": "qa-hcm" }
+  ],
+  "OccurredAt": "2026-11-27T10:21:07.512006608Z"
+}
+```
+
+### Platform events
+
+`PlatformProvisionedSuccessfully` has `Platform` and `Domain`. `PlatformProvisioningFailed` has `Platform`, `Domain` and `Error`.

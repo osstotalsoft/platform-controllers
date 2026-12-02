@@ -77,17 +77,19 @@ func (Provisioner) Provision(target provisioning.ProvisioningTarget, domain stri
 			}
 		}
 		imports := newImportOptions(target, infra)
-		upRes, result.Error = updateStack(stackName, target.GetPlatformName(), imports, infra.SecretStore, deployFunc(target, domain, infra, needsResourceGroup, imports))
+		report := newResourceReport()
+		upRes, result.Error = updateStack(stackName, target.GetPlatformName(), imports, infra.SecretStore, deployFunc(target, domain, infra, needsResourceGroup, imports, report))
 		if result.Error != nil {
 			return result
 		}
-		result.HasChanges = hasChanges(upRes.Summary)
+		result.Changes = changesOf(upRes.Summary)
+		result.Resources = report.resources()
 	} else {
 		destroyRes, result.Error = tryDestroyAndDeleteStack(stackName, target.GetPlatformName(), emptyDeployFunc)
 		if result.Error != nil {
 			return result
 		}
-		result.HasChanges = hasChanges(destroyRes.Summary)
+		result.Changes = changesOf(destroyRes.Summary)
 	}
 
 	return result
@@ -136,16 +138,36 @@ func hasSucceededUpdate(history []auto.UpdateSummary) bool {
 	return false
 }
 
-func hasChanges(summary auto.UpdateSummary) bool {
+// changesOf turns the resource changes of a stack update or destroy into the controller's change counts. The counts
+// are of the stack's resources: every resource the domain's program registers, and the stack itself.
+//
+// Pulumi counts by operation. Each operation the controller has a word for goes to its count. Any other operation
+// (reading an external resource, for one) counts as Updated: it is not "same", so it must show as a change, the way
+// every operation other than "same" has always made the provisioner report changes and start the migrations.
+func changesOf(summary auto.UpdateSummary) provisioning.ProvisioningChanges {
+	changes := provisioning.ProvisioningChanges{}
 	if summary.ResourceChanges == nil {
-		return false
+		return changes
 	}
-	for key := range *summary.ResourceChanges {
-		if apitype.OpType(key) != apitype.OpSame {
-			return true
+	for op, count := range *summary.ResourceChanges {
+		switch apitype.OpType(op) {
+		case apitype.OpSame:
+			changes.Unchanged += count
+		case apitype.OpCreate:
+			changes.Created += count
+		case apitype.OpImport:
+			changes.Imported += count
+		case apitype.OpUpdate:
+			changes.Updated += count
+		case apitype.OpReplace:
+			changes.Replaced += count
+		case apitype.OpDelete:
+			changes.Deleted += count
+		default:
+			changes.Updated += count
 		}
 	}
-	return false
+	return changes
 }
 
 func updateStack(stackName, projectName string, imports *importOptions, secretStore *provisioning.SecretStore, deployFunc pulumi.RunFunc) (auto.UpResult, error) {
@@ -385,7 +407,8 @@ func deployResource(target provisioning.ProvisioningTarget,
 	res provisioning.ProvisioningResource,
 	dependencies []pulumi.Resource,
 	imports *importOptions,
-	ctx *pulumi.Context) (pulumi.Resource, error) {
+	report *resourceReport,
+	ctx *pulumi.Context) (deployed pulumi.Resource, err error) {
 
 	kind := res.GetObjectKind().GroupVersionKind().Kind
 	imports = imports.forResource(res.GetProvisioningMeta())
@@ -394,6 +417,14 @@ func deployResource(target provisioning.ProvisioningTarget,
 	if kind == "" {
 		kind = reflect.Indirect(reflect.ValueOf(res)).Type().Name()
 	}
+
+	// What the resource became is read from what its deploy function returns, once it has returned without an error.
+	entry := report.forResource(kind, res, imports)
+	defer func() {
+		if err == nil {
+			reportDetails(entry, res, deployed)
+		}
+	}()
 
 	switch kind {
 	case string(provisioning.ProvisioningResourceKindKeycloakClient):
@@ -427,7 +458,7 @@ func deployResource(target provisioning.ProvisioningTarget,
 	}
 }
 
-func deployResourceWithDeps(target provisioning.ProvisioningTarget, rgName *pulumi.StringOutput, res provisioning.ProvisioningResource, provisionedRes provisionedResourceMap, infra *provisioning.InfrastructureManifests, imports *importOptions, ctx *pulumi.Context) (pulumi.Resource, error) {
+func deployResourceWithDeps(target provisioning.ProvisioningTarget, rgName *pulumi.StringOutput, res provisioning.ProvisioningResource, provisionedRes provisionedResourceMap, infra *provisioning.InfrastructureManifests, imports *importOptions, report *resourceReport, ctx *pulumi.Context) (pulumi.Resource, error) {
 
 	id := provisioningv1.ProvisioningResourceIdendtifier{Name: res.GetName(), Kind: provisioningv1.ProvisioningResourceKind(res.GetObjectKind().GroupVersionKind().Kind)}
 	if pulumiRes, found := provisionedRes[id]; found {
@@ -438,7 +469,7 @@ func deployResourceWithDeps(target provisioning.ProvisioningTarget, rgName *pulu
 
 	for _, dep := range res.GetProvisioningMeta().DependsOn {
 		if provRes, found := infra.Get(dep); found {
-			pulumiRes, err := deployResourceWithDeps(target, rgName, provRes, provisionedRes, infra, imports, ctx)
+			pulumiRes, err := deployResourceWithDeps(target, rgName, provRes, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -446,7 +477,7 @@ func deployResourceWithDeps(target provisioning.ProvisioningTarget, rgName *pulu
 		}
 	}
 
-	pulumiRes, err := deployResource(target, rgName, res, pulumiDeps, imports, ctx)
+	pulumiRes, err := deployResource(target, rgName, res, pulumiDeps, imports, report, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +488,7 @@ func deployResourceWithDeps(target provisioning.ProvisioningTarget, rgName *pulu
 }
 
 func deployFunc(target provisioning.ProvisioningTarget, domain string,
-	infra *provisioning.InfrastructureManifests, needsResourceGroup bool, imports *importOptions) pulumi.RunFunc {
+	infra *provisioning.InfrastructureManifests, needsResourceGroup bool, imports *importOptions, report *resourceReport) pulumi.RunFunc {
 
 	return func(ctx *pulumi.Context) error {
 
@@ -475,91 +506,91 @@ func deployFunc(target provisioning.ProvisioningTarget, domain string,
 		}
 
 		for _, user := range infra.EntraUsers {
-			_, err := deployResourceWithDeps(target, rgName, user, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, user, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, user := range infra.MinioBuckets {
-			_, err := deployResourceWithDeps(target, rgName, user, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, user, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, container := range infra.AzureBlobContainers {
-			_, err := deployResourceWithDeps(target, rgName, container, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, container, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, keycloakClient := range infra.KeycloakClients {
-			_, err := deployResourceWithDeps(target, rgName, keycloakClient, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, keycloakClient, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, db := range infra.AzureDbs {
-			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, db := range infra.AzureManagedDbs {
-			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, db := range infra.AzurePowerShellScripts {
-			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, hr := range infra.HelmReleases {
-			_, err := deployResourceWithDeps(target, rgName, hr, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, hr, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, hrV2 := range infra.HelmReleaseV2s {
-			_, err := deployResourceWithDeps(target, rgName, hrV2, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, hrV2, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, vm := range infra.AzureVirtualMachines {
-			_, err := deployResourceWithDeps(target, rgName, vm, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, vm, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, avd := range infra.AzureVirtualDesktops {
-			_, err := deployResourceWithDeps(target, rgName, avd, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, avd, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, db := range infra.MsSqlDbs {
-			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, db, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}
 		}
 
 		for _, ls := range infra.LocalScripts {
-			_, err := deployResourceWithDeps(target, rgName, ls, provisionedRes, infra, imports, ctx)
+			_, err := deployResourceWithDeps(target, rgName, ls, provisionedRes, infra, imports, report, ctx)
 			if err != nil {
 				return err
 			}

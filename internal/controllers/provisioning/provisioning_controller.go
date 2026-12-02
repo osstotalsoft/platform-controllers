@@ -100,6 +100,9 @@ type ProvisioningController struct {
 
 	azureEnabled         bool
 	skipInitialReconcile bool
+
+	// now is the clock the published events are timestamped with.
+	now func() time.Time
 }
 
 func NewProvisioningController(clientSet clientset.Interface,
@@ -154,6 +157,8 @@ func NewProvisioningController(clientSet clientset.Interface,
 
 		azureEnabled:         azureEnabled,
 		skipInitialReconcile: skipInitialReconcile,
+
+		now: time.Now,
 	}
 
 	if eventBroadcaster != nil {
@@ -396,16 +401,18 @@ func (c *ProvisioningController) provisionDomain(target ProvisioningTarget, doma
 		return false, err
 	}
 
+	c.publishStartedEvent(target, domain)
+
 	result := c.provisioner.Provision(target, domain, resources)
 
-	if result.Error == nil && result.HasChanges {
+	if result.Error == nil && result.HasChanges() {
 		result.Error = c.startMigrationsFor(target, domain)
 	}
 
 	if result.Error == nil {
-		c.publishSuccessEvents(target, domain)
+		c.publishSuccessEvents(target, domain, result)
 	} else {
-		c.publishFailureEvents(target, domain, result.Error)
+		c.publishFailureEvents(target, domain, resources, result.Error)
 	}
 
 	return !resources.IsEmpty(), result.Error
@@ -670,23 +677,21 @@ func (c *ProvisioningController) findTenantCategory(platform, categoryName strin
 	return nil, errors.NewNotFound(platformv1.Resource("tenantcategory"), categoryName)
 }
 
-func (c *ProvisioningController) publishSuccessEvents(target ProvisioningTarget, domain string) {
+// publishSuccessEvents tells that domain was provisioned for target, with what result reports of it.
+func (c *ProvisioningController) publishSuccessEvents(target ProvisioningTarget, domain string, result ProvisioningResult) {
 	c.recorder.Event(target, corev1.EventTypeNormal, fmt.Sprintf(DomainProvisionedSuccessfullyFormat, domain), fmt.Sprintf(DomainProvisionedSuccessfullyFormat, domain))
 
 	topic, ev := MatchTarget(target,
 		func(tenant *platformv1.Tenant) tuple.T2[string, any] {
-			var ev any = struct {
-				TenantId          string
-				TenantName        string
-				TenantDescription string
-				Platform          string
-				Domain            string
-			}{
+			var ev any = tenantProvisionedSuccessfullyEvent{
 				TenantId:          tenant.Spec.Id,
 				TenantName:        tenant.Name,
 				TenantDescription: tenant.Spec.Description,
 				Platform:          tenant.Spec.PlatformRef,
 				Domain:            domain,
+				Changes:           result.Changes,
+				Resources:         provisionedResourcesOf(result),
+				OccurredAt:        c.now().UTC(),
 			}
 
 			topic := tenantProvisionedSuccessfullyTopic
@@ -712,25 +717,23 @@ func (c *ProvisioningController) publishSuccessEvents(target ProvisioningTarget,
 	}
 }
 
-func (c *ProvisioningController) publishFailureEvents(target ProvisioningTarget, domain string, err error) {
+// publishFailureEvents tells that provisioning domain for target failed with err. resources are the ones declared for
+// the domain, nil when the failure came before they were read.
+func (c *ProvisioningController) publishFailureEvents(target ProvisioningTarget, domain string, resources *InfrastructureManifests, err error) {
 	c.recorder.Event(target, corev1.EventTypeWarning, fmt.Sprintf(DomainProvisionningFailedFormat, domain), err.Error())
 
 	topic, ev := MatchTarget(target,
 		func(tenant *platformv1.Tenant) tuple.T2[string, any] {
-			var ev any = struct {
-				TenantId          string
-				TenantName        string
-				TenantDescription string
-				Platform          string
-				Domain            string
-				Error             string
-			}{
+			var ev any = tenantProvisioningFailedEvent{
 				TenantId:          tenant.Spec.Id,
 				TenantName:        tenant.Name,
 				TenantDescription: tenant.Spec.Description,
 				Platform:          tenant.GetPlatformName(),
 				Domain:            domain,
 				Error:             err.Error(),
+				Attempt:           c.attemptOf(tenant, domain),
+				Resources:         declaredResourcesOf(resources),
+				OccurredAt:        c.now().UTC(),
 			}
 
 			topic := tenantProvisioningFailedTopic

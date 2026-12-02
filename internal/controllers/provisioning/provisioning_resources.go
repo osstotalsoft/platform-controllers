@@ -1,6 +1,9 @@
 package provisioning
 
 import (
+	"reflect"
+	"sort"
+
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/strings/slices"
 	platformv1 "totalsoft.ro/platform-controllers/pkg/apis/platform/v1alpha1"
@@ -73,6 +76,56 @@ func (infra *InfrastructureManifests) IsEmpty() bool {
 		len(infra.MsSqlDbs) == 0 &&
 		len(infra.LocalScripts) == 0 &&
 		len(infra.KeycloakClients) == 0
+}
+
+// DeclaredResources lists the resources of every kind, ordered by kind, namespace and name: the informers list them
+// in no particular order.
+func (infra *InfrastructureManifests) DeclaredResources() []DeclaredResource {
+	declared := []DeclaredResource{}
+	declared = appendDeclared(declared, infra.EntraUsers)
+	declared = appendDeclared(declared, infra.MinioBuckets)
+	declared = appendDeclared(declared, infra.AzureBlobContainers)
+	declared = appendDeclared(declared, infra.AzureDbs)
+	declared = appendDeclared(declared, infra.AzureManagedDbs)
+	declared = appendDeclared(declared, infra.AzurePowerShellScripts)
+	declared = appendDeclared(declared, infra.HelmReleases)
+	declared = appendDeclared(declared, infra.HelmReleaseV2s)
+	declared = appendDeclared(declared, infra.AzureVirtualMachines)
+	declared = appendDeclared(declared, infra.AzureVirtualDesktops)
+	declared = appendDeclared(declared, infra.MsSqlDbs)
+	declared = appendDeclared(declared, infra.LocalScripts)
+	declared = appendDeclared(declared, infra.KeycloakClients)
+
+	sort.Slice(declared, func(i, j int) bool { return declared[i].Before(declared[j]) })
+	return declared
+}
+
+func appendDeclared[R ProvisioningResource](declared []DeclaredResource, resources []R) []DeclaredResource {
+	for _, res := range resources {
+		declared = append(declared, DeclaredResourceOf(res))
+	}
+	return declared
+}
+
+// DeclaredResourceOf identifies res. Objects read from an informer may lack their kind
+// (https://github.com/kubernetes/client-go/issues/308), which is then the name of their type.
+func DeclaredResourceOf(res ProvisioningResource) DeclaredResource {
+	kind := res.GetObjectKind().GroupVersionKind().Kind
+	if kind == "" {
+		kind = reflect.Indirect(reflect.ValueOf(res)).Type().Name()
+	}
+	return DeclaredResource{Kind: kind, Name: res.GetName(), Namespace: res.GetNamespace()}
+}
+
+// Before orders declared resources by kind, namespace and name.
+func (r DeclaredResource) Before(other DeclaredResource) bool {
+	if r.Kind != other.Kind {
+		return r.Kind < other.Kind
+	}
+	if r.Namespace != other.Namespace {
+		return r.Namespace < other.Namespace
+	}
+	return r.Name < other.Name
 }
 
 func (infra *InfrastructureManifests) Get(id provisioningv1.ProvisioningResourceIdendtifier) (ProvisioningResource, bool) {

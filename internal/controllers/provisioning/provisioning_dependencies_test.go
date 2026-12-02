@@ -35,6 +35,16 @@ type depsHarness struct {
 	isProvisionedErr   error
 	isProvisionedCalls map[string]int // domain -> number of IsProvisioned calls
 	topics             []string
+	messages           []publishedMessage
+	// provision, when set, gives the result of provisioning; the default is a success without changes.
+	provision func(infra *InfrastructureManifests) ProvisioningResult
+}
+
+// publishedMessage is a message the controller published, with the number of provisioner runs before it.
+type publishedMessage struct {
+	topic          string
+	data           any
+	provisionedYet int
 }
 
 func newDepsHarness(t *testing.T, objects ...runtime.Object) *depsHarness {
@@ -54,6 +64,9 @@ func newDepsHarness(t *testing.T, objects ...runtime.Object) *depsHarness {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.provisioned = append(h.provisioned, target.GetName()+"/"+domain)
+			if h.provision != nil {
+				return h.provision(infra)
+			}
 			return ProvisioningResult{}
 		},
 		isProvisioned: func(target ProvisioningTarget, domain string) (bool, error) {
@@ -67,6 +80,7 @@ func newDepsHarness(t *testing.T, objects ...runtime.Object) *depsHarness {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.topics = append(h.topics, topic)
+		h.messages = append(h.messages, publishedMessage{topic: topic, data: data, provisionedYet: len(h.provisioned)})
 		return nil
 	}
 
@@ -121,6 +135,19 @@ func (h *depsHarness) provisionedTargets() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string{}, h.provisioned...)
+}
+
+// published returns the messages published to topic, in order.
+func (h *depsHarness) published(topic string) []publishedMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	matching := []publishedMessage{}
+	for _, m := range h.messages {
+		if m.topic == topic {
+			matching = append(matching, m)
+		}
+	}
+	return matching
 }
 
 func (h *depsHarness) publishedTopics() []string {
@@ -200,7 +227,7 @@ func TestDomainDependencies(t *testing.T) {
 			assert.Contains(t, waiting[0], "domain b waits for domain a to be provisioned")
 			assert.True(t, strings.HasPrefix(waiting[0], "Normal "))
 		}
-		assert.Empty(t, h.publishedTopics(), "waiting is neither a success nor a failure")
+		assert.Equal(t, []string{tenantProvisioningWaitingTopic}, h.publishedTopics(), "waiting is neither a start, a success nor a failure")
 		assert.Zero(t, h.c.workqueue.Len())
 		assert.Zero(t, h.c.workqueue.NumRequeues(t1Key("b")), "waiting must not be retried with backoff")
 	})
@@ -215,7 +242,11 @@ func TestDomainDependencies(t *testing.T) {
 
 		h.sync(t1Key("b"))
 		assert.Equal(t, []string{"t1/a", "t1/b"}, h.provisionedTargets())
-		assert.Equal(t, []string{tenantProvisionedSuccessfullyTopic, tenantProvisionedSuccessfullyTopic}, h.publishedTopics())
+		assert.Equal(t, []string{
+			tenantProvisioningWaitingTopic,
+			tenantProvisioningStartedTopic, tenantProvisionedSuccessfullyTopic,
+			tenantProvisioningStartedTopic, tenantProvisionedSuccessfullyTopic,
+		}, h.publishedTopics())
 	})
 
 	t.Run("U3 the dependency's success wakes a dependent that never succeeded, even if it wasn't seen waiting", func(t *testing.T) {

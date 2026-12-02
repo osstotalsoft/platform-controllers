@@ -66,12 +66,8 @@ func TestProvisioningController_processNextWorkItem(t *testing.T) {
 			t.Error("expected output tenant dev1, got", (*outputs)[0].target.GetName())
 		}
 
-		for i := 0; i < 3; i++ {
-			msg := <-msgChan
-			if msg.Topic != tenantProvisionedSuccessfullyTopic {
-				t.Error("expected message pblished to topic ", tenantProvisionedSuccessfullyTopic, ", got", msg.Topic)
-			}
-		}
+		assert.Equal(t, map[string]int{tenantProvisioningStartedTopic: 3, tenantProvisionedSuccessfullyTopic: 3},
+			receiveTopics(msgChan, 6))
 
 	})
 
@@ -171,10 +167,8 @@ func TestProvisioningController_processNextWorkItem(t *testing.T) {
 			t.Error("expected one managed db, got", len((*outputs)[0].infra.AzureManagedDbs))
 		}
 
-		msg := <-msgChan
-		if msg.Topic != tenantProvisionedSuccessfullyTopic {
-			t.Error("expected message pblished to topic ", tenantProvisionedSuccessfullyTopic, ", got", msg.Topic)
-		}
+		assert.Equal(t, map[string]int{tenantProvisioningStartedTopic: 1, tenantProvisionedSuccessfullyTopic: 1},
+			receiveTopics(msgChan, 2))
 	})
 
 	t.Run("add one tenant and one database different platforms", func(t *testing.T) {
@@ -212,10 +206,8 @@ func TestProvisioningController_processNextWorkItem(t *testing.T) {
 			t.Error("expected no managed db, got", len((*outputs)[0].infra.AzureManagedDbs))
 		}
 
-		msg := <-msgChan
-		if msg.Topic != tenantProvisionedSuccessfullyTopic {
-			t.Error("expected message pblished to topic ", tenantProvisionedSuccessfullyTopic, ", got", msg.Topic)
-		}
+		assert.Equal(t, map[string]int{tenantProvisioningStartedTopic: 1, tenantProvisionedSuccessfullyTopic: 1},
+			receiveTopics(msgChan, 2))
 	})
 
 	t.Run("skip tenant resource provisioning", func(t *testing.T) {
@@ -1137,6 +1129,16 @@ func runControllerWithDefaultFakes(objects []runtime.Object) (*ProvisioningContr
 	c.factory.WaitForCacheSync(nil)
 
 	return c, &outputs, msgChan
+}
+
+// receiveTopics reads n messages from msgChan and counts them by topic. The mock publisher delivers each message from
+// its own goroutine, so they arrive in no particular order.
+func receiveTopics(msgChan chan messagingMock.RcvMsg, n int) map[string]int {
+	topics := map[string]int{}
+	for i := 0; i < n; i++ {
+		topics[(<-msgChan).Topic]++
+	}
+	return topics
 }
 
 // fakeProvisioner is a Provisioner that calls its function fields. A nil provision succeeds without changes, and a nil

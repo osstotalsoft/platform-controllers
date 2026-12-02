@@ -272,7 +272,7 @@ func TestImportResourceLevelOverride(t *testing.T) {
 	run := func(t *testing.T, bucket *provisioningv1.MinioBucket, imports *importOptions) *resourceCaptureMocks {
 		capture := newResourceCaptureMocks()
 		err := pulumi.RunErr(func(ctx *pulumi.Context) error {
-			_, err := deployResource(tenant, nil, bucket, []pulumi.Resource{}, imports, ctx)
+			_, err := deployResource(tenant, nil, bucket, []pulumi.Resource{}, imports, nil, ctx)
 			return err
 		}, pulumi.WithMocks("project", "stack", capture))
 		assert.NoError(t, err)
