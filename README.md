@@ -122,12 +122,21 @@ monitors infrastructure manifests and provisions the desired infrastructure for 
 | VAULT_ADDR             | http://localhost:8200 | address to vault server                                                                |
 | VAULT_TOKEN            | {token}               | vault token                                                                            |
 | MIGRATION_JOBS_ENABLED | false                 | whether to start migration jobs, see [Migration jobs](#migration-jobs); default `true` |
+| PULUMI_RUN_PROGRAM     | true                  | run the Pulumi program during the refresh, see [Refreshing with the program](#refreshing-with-the-program); default `false` |
 
 ### Migration jobs
 
 When a tenant's domain is provisioned with changes and the tenant is enabled, the provisioner starts the domain's migrations: it clones every Job labelled `provisioning.totalsoft.ro/migration-job-template: "true"` and `platform.totalsoft.ro/domain: <domain>` into a Job for the tenant.
 
 `MIGRATION_JOBS_ENABLED=false` (Helm value `global.migrationJobsEnabled: false`) turns this off for the whole cluster
+
+### Refreshing with the program
+
+`PULUMI_RUN_PROGRAM=true` makes the Pulumi CLI run the program during the refresh before each update (like `pulumi refresh --run-program`), so resources are refreshed with the provider version the program uses, not the one recorded in the state.
+
+Use it after an `azure-native` upgrade. v3 changed the default Azure API versions, so a stack's first update after the upgrade sends a full PUT for every Azure resource (`~azureApiVersion`). For an `AzureManagedDatabase` restored with `restoreFrom`, the stored inputs still ask for a restore, and the PUT fails with `409 RemoteDatabaseExists` (`AzureDatabase` copies are exposed the same way). With the variable on, the refresh records the new API version and the update sends no PUT.
+
+It runs the program twice per reconcile, so turn it off once every stack has reconciled after the upgrade. The restore inputs stay in the state, so a later change that updates such a database still fails; remove them with `pulumi stack export` / `pulumi stack import`.
 
 ### Target
 
